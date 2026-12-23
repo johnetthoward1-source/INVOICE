@@ -1,0 +1,6 @@
+{
+  "name": "Eid Brothers Inc Invoice System",
+  "description": "Product catalog and billing system with automatic USD calculation matching the exact Eid Brothers Inc invoice layout.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

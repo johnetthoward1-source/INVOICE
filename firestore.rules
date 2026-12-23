@@ -1,0 +1,587 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global default-deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // ---------- Reusable Global Helpers ----------
+    function isValidId(id) {
+      return id is string
+        && id.size() >= 1
+        && id.size() <= 128
+        && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerifiedUser() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isOwner(userId) {
+      return isSignedIn() && request.auth.uid == userId;
+    }
+
+    function isVerifiedOwner(userId) {
+      return isVerifiedUser() && request.auth.uid == userId;
+    }
+
+    function myMemberId() {
+      return request.auth.token.email.lower().replace('[^a-z0-9_-]', '_');
+    }
+
+    function isRootAdmin() {
+      return isVerifiedUser()
+        && request.auth.token.email.lower() == 'johnetthoward1@gmail.com';
+    }
+
+    function isAssignedAdmin() {
+      return isVerifiedUser()
+        && exists(/databases/$(database)/documents/companyMembers/$(myMemberId()))
+        && get(/databases/$(database)/documents/companyMembers/$(myMemberId())).data.active == true
+        && get(/databases/$(database)/documents/companyMembers/$(myMemberId())).data.role == 'admin';
+    }
+
+    function isAdmin() {
+      return isRootAdmin() || isAssignedAdmin();
+    }
+
+    function isActiveMember() {
+      return isAdmin()
+        || (
+          isVerifiedUser()
+          && exists(/databases/$(database)/documents/companyMembers/$(myMemberId()))
+          && get(/databases/$(database)/documents/companyMembers/$(myMemberId())).data.active == true
+        );
+    }
+
+    function canIssueInvoices() {
+      return isAdmin()
+        || (
+          isVerifiedUser()
+          && exists(/databases/$(database)/documents/companyMembers/$(myMemberId()))
+          && get(/databases/$(database)/documents/companyMembers/$(myMemberId())).data.active == true
+          && get(/databases/$(database)/documents/companyMembers/$(myMemberId())).data.canIssueInvoices == true
+        );
+    }
+
+    function isValidNumber(val, minVal, maxVal) {
+      return (val is int || val is float) && val >= minVal && val <= maxVal;
+    }
+
+    // ---------- Validation Blueprints ----------
+    function isValidCompanyMember(data) {
+      return data.email is string && data.email.size() >= 3 && data.email.size() <= 120
+        && data.email == data.email.lower()
+        && data.displayName is string && data.displayName.size() <= 120
+        && data.role in ['admin', 'issuer', 'viewer']
+        && data.canIssueInvoices is bool
+        && data.active is bool
+        && data.assignedBy is string && data.assignedBy.size() >= 1 && data.assignedBy.size() <= 120
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidProduct(data, expectedOwner) {
+      return data.ownerId is string
+        && data.ownerId == expectedOwner
+        && data.ownerId.size() <= 128
+        && data.ownerId.matches('^[a-zA-Z0-9_\\-]+$')
+        && data.name is string && data.name.size() >= 1 && data.name.size() <= 120
+        && data.brand is string && data.brand.size() <= 60
+        && data.sku is string && data.sku.size() <= 40
+        && data.unit is string && data.unit.size() <= 30
+        && isValidNumber(data.rate, 0, 1000000)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidCustomer(data, expectedOwner) {
+      return data.ownerId is string
+        && data.ownerId == expectedOwner
+        && data.ownerId.size() <= 128
+        && data.ownerId.matches('^[a-zA-Z0-9_\\-]+$')
+        && data.name is string && data.name.size() >= 1 && data.name.size() <= 120
+        && data.address is string && data.address.size() <= 200
+        && data.phone is string && data.phone.size() <= 40
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidInvoice(data, expectedOwner) {
+      return data.ownerId is string
+        && data.ownerId == expectedOwner
+        && data.ownerId.size() <= 128
+        && data.ownerId.matches('^[a-zA-Z0-9_\\-]+$')
+        && (!('issuedByEmail' in data) || (data.issuedByEmail is string && data.issuedByEmail.size() <= 120))
+        && data.invoiceNumber is string && data.invoiceNumber.size() >= 1 && data.invoiceNumber.size() <= 40
+        && data.date is string && data.date.size() >= 4 && data.date.size() <= 20
+        && data.date.matches('^\\d{4}-\\d{2}-\\d{2}$')
+        && data.customerName is string && data.customerName.size() >= 1 && data.customerName.size() <= 120
+        && data.customerAddress is string && data.customerAddress.size() <= 200
+        && data.companyName is string && data.companyName.size() >= 1 && data.companyName.size() <= 120
+        && data.companyLine1 is string && data.companyLine1.size() <= 120
+        && data.companyLine2 is string && data.companyLine2.size() <= 120
+        && isValidNumber(data.itemCount, 0, 200)
+        && isValidNumber(data.totalAmount, 0, 100000000)
+        && data.status in ['draft', 'issued', 'paid']
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidInvoiceItem(data, expectedOwner) {
+      return data.ownerId is string
+        && data.ownerId == expectedOwner
+        && data.ownerId.size() <= 128
+        && data.ownerId.matches('^[a-zA-Z0-9_\\-]+$')
+        && data.productId is string && data.productId.size() <= 128
+        && isValidNumber(data.quantity, 0.01, 1000000)
+        && data.description is string && data.description.size() >= 1 && data.description.size() <= 160
+        && isValidNumber(data.rate, 0, 1000000)
+        && isValidNumber(data.amount, 0, 1000000000)
+        && (data.amount - (data.quantity * data.rate)) >= -0.02
+        && (data.amount - (data.quantity * data.rate)) <= 0.02
+        && isValidNumber(data.sortOrder, 0, 500)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidCompanySettings(data, expectedOwner) {
+      return data.ownerId is string
+        && data.ownerId == expectedOwner
+        && data.ownerId.size() <= 128
+        && data.ownerId.matches('^[a-zA-Z0-9_\\-]+$')
+        && data.companyName is string && data.companyName.size() >= 1 && data.companyName.size() <= 120
+        && data.companyLine1 is string && data.companyLine1.size() <= 120
+        && data.companyLine2 is string && data.companyLine2.size() <= 120
+        && isValidNumber(data.nextSequence, 1, 9999999)
+        && data.updatedAt is timestamp;
+    }
+
+    // ---------- Authorized Users / RBAC Roster ----------
+    match /companyMembers/{memberId} {
+      // Users may only read their own membership doc; only admins can list or read others
+      allow get: if isVerifiedUser()
+        && isValidId(memberId)
+        && (isAdmin() || memberId == myMemberId());
+
+      allow list: if isAdmin();
+
+      allow create: if isAdmin()
+        && isValidId(memberId)
+        && incoming().keys().hasAll([
+          'email', 'displayName', 'role', 'canIssueInvoices',
+          'active', 'assignedBy', 'createdAt', 'updatedAt'
+        ])
+        && incoming().keys().hasOnly([
+          'email', 'displayName', 'role', 'canIssueInvoices',
+          'active', 'assignedBy', 'createdAt', 'updatedAt'
+        ])
+        && isValidCompanyMember(incoming())
+        && incoming().email.lower().replace('[^a-z0-9_-]', '_') == memberId
+        && incoming().assignedBy == request.auth.token.email.lower()
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+
+      allow update: if isAdmin()
+        && isValidId(memberId)
+        && isValidCompanyMember(incoming())
+        && incoming().email == existing().email
+        && incoming().createdAt == existing().createdAt
+        && incoming().assignedBy == request.auth.token.email.lower()
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'displayName', 'role', 'canIssueInvoices', 'active', 'assignedBy', 'updatedAt'
+        ]);
+
+      allow delete: if isAdmin()
+        && isValidId(memberId)
+        && existing().email != 'johnetthoward1@gmail.com';
+    }
+
+    // ---------- Shared Organization Workspace (Eid Brothers Inc) ----------
+    match /org/{orgId} {
+      match /products/{productId} {
+        allow get: if orgId == 'eid_brothers' && isActiveMember() && isValidId(productId);
+        allow list: if orgId == 'eid_brothers' && isActiveMember();
+
+        allow create: if orgId == 'eid_brothers'
+          && isAdmin()
+          && isValidId(productId)
+          && incoming().keys().hasAll(['ownerId', 'name', 'brand', 'sku', 'unit', 'rate', 'createdAt', 'updatedAt'])
+          && incoming().keys().hasOnly(['ownerId', 'name', 'brand', 'sku', 'unit', 'rate', 'createdAt', 'updatedAt'])
+          && isValidProduct(incoming(), request.auth.uid)
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time;
+
+        allow update: if orgId == 'eid_brothers'
+          && isAdmin()
+          && isValidId(productId)
+          && isValidProduct(incoming(), existing().ownerId)
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly(['name', 'brand', 'sku', 'unit', 'rate', 'updatedAt']);
+
+        allow delete: if orgId == 'eid_brothers'
+          && isAdmin()
+          && isValidId(productId);
+      }
+
+      match /customers/{customerId} {
+        allow get: if orgId == 'eid_brothers' && isActiveMember() && isValidId(customerId);
+        allow list: if orgId == 'eid_brothers' && isActiveMember();
+
+        allow create: if orgId == 'eid_brothers'
+          && canIssueInvoices()
+          && isValidId(customerId)
+          && incoming().keys().hasAll(['ownerId', 'name', 'address', 'phone', 'createdAt', 'updatedAt'])
+          && incoming().keys().hasOnly(['ownerId', 'name', 'address', 'phone', 'createdAt', 'updatedAt'])
+          && isValidCustomer(incoming(), request.auth.uid)
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time;
+
+        allow update: if orgId == 'eid_brothers'
+          && (isAdmin() || (canIssueInvoices() && existing().ownerId == request.auth.uid))
+          && isValidId(customerId)
+          && isValidCustomer(incoming(), existing().ownerId)
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly(['name', 'address', 'phone', 'updatedAt']);
+
+        allow delete: if orgId == 'eid_brothers'
+          && isAdmin()
+          && isValidId(customerId);
+      }
+
+      match /invoices/{invoiceId} {
+        allow get: if orgId == 'eid_brothers' && isActiveMember() && isValidId(invoiceId);
+        allow list: if orgId == 'eid_brothers' && isActiveMember();
+
+        allow create: if orgId == 'eid_brothers'
+          && canIssueInvoices()
+          && isValidId(invoiceId)
+          && incoming().keys().hasAll([
+            'ownerId', 'issuedByEmail', 'invoiceNumber', 'date', 'customerName', 'customerAddress',
+            'companyName', 'companyLine1', 'companyLine2', 'itemCount', 'totalAmount',
+            'status', 'createdAt', 'updatedAt'
+          ])
+          && incoming().keys().hasOnly([
+            'ownerId', 'issuedByEmail', 'invoiceNumber', 'date', 'customerName', 'customerAddress',
+            'companyName', 'companyLine1', 'companyLine2', 'itemCount', 'totalAmount',
+            'status', 'createdAt', 'updatedAt'
+          ])
+          && isValidInvoice(incoming(), request.auth.uid)
+          && incoming().issuedByEmail == request.auth.token.email.lower()
+          && incoming().status in ['draft', 'issued']
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time;
+
+        allow update: if orgId == 'eid_brothers'
+          && (isAdmin() || (canIssueInvoices() && existing().ownerId == request.auth.uid))
+          && isValidId(invoiceId)
+          && isValidInvoice(incoming(), existing().ownerId)
+          && existing().status != 'paid'
+          && incoming().ownerId == existing().ownerId
+          && incoming().issuedByEmail == existing().issuedByEmail
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && (
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'invoiceNumber', 'date', 'customerName', 'customerAddress',
+              'companyName', 'companyLine1', 'companyLine2', 'itemCount',
+              'totalAmount', 'status', 'updatedAt'
+            ])
+            || (
+              incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt'])
+              && (
+                (existing().status == 'draft' && incoming().status in ['issued', 'paid'])
+                || (existing().status == 'issued' && incoming().status == 'paid')
+              )
+            )
+          );
+
+        allow delete: if orgId == 'eid_brothers'
+          && (isAdmin() || (canIssueInvoices() && existing().ownerId == request.auth.uid && existing().status == 'draft'))
+          && isValidId(invoiceId);
+
+        match /items/{itemId} {
+          allow get: if orgId == 'eid_brothers'
+            && isActiveMember()
+            && isValidId(invoiceId)
+            && isValidId(itemId);
+
+          allow list: if orgId == 'eid_brothers' && isActiveMember();
+
+          allow create: if orgId == 'eid_brothers'
+            && canIssueInvoices()
+            && isValidId(invoiceId)
+            && isValidId(itemId)
+            && incoming().keys().hasAll([
+              'ownerId', 'productId', 'quantity', 'description',
+              'rate', 'amount', 'sortOrder', 'createdAt', 'updatedAt'
+            ])
+            && incoming().keys().hasOnly([
+              'ownerId', 'productId', 'quantity', 'description',
+              'rate', 'amount', 'sortOrder', 'createdAt', 'updatedAt'
+            ])
+            && isValidInvoiceItem(incoming(), request.auth.uid)
+            && incoming().createdAt == request.time
+            && incoming().updatedAt == request.time
+            && existsAfter(/databases/$(database)/documents/org/$(orgId)/invoices/$(invoiceId))
+            && (
+              isAdmin()
+              || getAfter(/databases/$(database)/documents/org/$(orgId)/invoices/$(invoiceId)).data.ownerId == request.auth.uid
+            )
+            && getAfter(/databases/$(database)/documents/org/$(orgId)/invoices/$(invoiceId)).data.status != 'paid';
+
+          allow update: if orgId == 'eid_brothers'
+            && canIssueInvoices()
+            && isValidId(invoiceId)
+            && isValidId(itemId)
+            && isValidInvoiceItem(incoming(), existing().ownerId)
+            && incoming().createdAt == existing().createdAt
+            && incoming().updatedAt == request.time
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'productId', 'quantity', 'description', 'rate', 'amount', 'sortOrder', 'updatedAt'
+            ])
+            && exists(/databases/$(database)/documents/org/$(orgId)/invoices/$(invoiceId))
+            && (
+              isAdmin()
+              || get(/databases/$(database)/documents/org/$(orgId)/invoices/$(invoiceId)).data.ownerId == request.auth.uid
+            )
+            && get(/databases/$(database)/documents/org/$(orgId)/invoices/$(invoiceId)).data.status != 'paid';
+
+          allow delete: if orgId == 'eid_brothers'
+            && canIssueInvoices()
+            && isValidId(invoiceId)
+            && isValidId(itemId)
+            && exists(/databases/$(database)/documents/org/$(orgId)/invoices/$(invoiceId))
+            && (
+              isAdmin()
+              || get(/databases/$(database)/documents/org/$(orgId)/invoices/$(invoiceId)).data.ownerId == request.auth.uid
+            )
+            && get(/databases/$(database)/documents/org/$(orgId)/invoices/$(invoiceId)).data.status != 'paid';
+        }
+      }
+
+      match /settings/{settingId} {
+        allow get: if orgId == 'eid_brothers' && isActiveMember() && settingId == 'company';
+
+        allow create: if orgId == 'eid_brothers'
+          && isAdmin()
+          && settingId == 'company'
+          && incoming().keys().hasAll(['ownerId', 'companyName', 'companyLine1', 'companyLine2', 'nextSequence', 'updatedAt'])
+          && incoming().keys().hasOnly(['ownerId', 'companyName', 'companyLine1', 'companyLine2', 'nextSequence', 'updatedAt'])
+          && isValidCompanySettings(incoming(), request.auth.uid)
+          && incoming().updatedAt == request.time;
+
+        allow update: if orgId == 'eid_brothers'
+          && isAdmin()
+          && settingId == 'company'
+          && isValidCompanySettings(incoming(), existing().ownerId)
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly([
+            'companyName', 'companyLine1', 'companyLine2', 'nextSequence', 'updatedAt'
+          ]);
+
+        allow delete: if false;
+      }
+    }
+
+    // ---------- Legacy Per-User Collections (Retained Read/Write for Existing Owners) ----------
+    match /users/{userId}/products/{productId} {
+      allow get: if isOwner(userId) && isValidId(userId) && isValidId(productId);
+      allow list: if isOwner(userId) && resource.data.ownerId == request.auth.uid;
+
+      allow create: if isVerifiedOwner(userId)
+        && isValidId(userId)
+        && isValidId(productId)
+        && incoming().keys().hasAll(['ownerId', 'name', 'brand', 'sku', 'unit', 'rate', 'createdAt', 'updatedAt'])
+        && incoming().keys().hasOnly(['ownerId', 'name', 'brand', 'sku', 'unit', 'rate', 'createdAt', 'updatedAt'])
+        && isValidProduct(incoming(), userId)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+
+      allow update: if isVerifiedOwner(userId)
+        && isValidId(userId)
+        && isValidId(productId)
+        && isValidProduct(incoming(), userId)
+        && incoming().ownerId == existing().ownerId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['name', 'brand', 'sku', 'unit', 'rate', 'updatedAt']);
+
+      allow delete: if isVerifiedOwner(userId)
+        && isValidId(userId)
+        && isValidId(productId)
+        && existing().ownerId == request.auth.uid;
+    }
+
+    match /users/{userId}/customers/{customerId} {
+      allow get: if isOwner(userId) && isValidId(userId) && isValidId(customerId);
+      allow list: if isOwner(userId) && resource.data.ownerId == request.auth.uid;
+
+      allow create: if isVerifiedOwner(userId)
+        && isValidId(userId)
+        && isValidId(customerId)
+        && incoming().keys().hasAll(['ownerId', 'name', 'address', 'phone', 'createdAt', 'updatedAt'])
+        && incoming().keys().hasOnly(['ownerId', 'name', 'address', 'phone', 'createdAt', 'updatedAt'])
+        && isValidCustomer(incoming(), userId)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+
+      allow update: if isVerifiedOwner(userId)
+        && isValidId(userId)
+        && isValidId(customerId)
+        && isValidCustomer(incoming(), userId)
+        && incoming().ownerId == existing().ownerId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['name', 'address', 'phone', 'updatedAt']);
+
+      allow delete: if isVerifiedOwner(userId)
+        && isValidId(userId)
+        && isValidId(customerId)
+        && existing().ownerId == request.auth.uid;
+    }
+
+    match /users/{userId}/invoices/{invoiceId} {
+      allow get: if isOwner(userId) && isValidId(userId) && isValidId(invoiceId);
+      allow list: if isOwner(userId) && resource.data.ownerId == request.auth.uid;
+
+      allow create: if isVerifiedOwner(userId)
+        && isValidId(userId)
+        && isValidId(invoiceId)
+        && incoming().keys().hasAll([
+          'ownerId', 'invoiceNumber', 'date', 'customerName', 'customerAddress',
+          'companyName', 'companyLine1', 'companyLine2', 'itemCount', 'totalAmount',
+          'status', 'createdAt', 'updatedAt'
+        ])
+        && incoming().keys().hasOnly([
+          'ownerId', 'invoiceNumber', 'date', 'customerName', 'customerAddress',
+          'companyName', 'companyLine1', 'companyLine2', 'itemCount', 'totalAmount',
+          'status', 'createdAt', 'updatedAt'
+        ])
+        && isValidInvoice(incoming(), userId)
+        && incoming().status in ['draft', 'issued']
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+
+      allow update: if isVerifiedOwner(userId)
+        && isValidId(userId)
+        && isValidId(invoiceId)
+        && isValidInvoice(incoming(), userId)
+        && existing().status != 'paid'
+        && incoming().ownerId == existing().ownerId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'invoiceNumber', 'date', 'customerName', 'customerAddress',
+            'companyName', 'companyLine1', 'companyLine2', 'itemCount',
+            'totalAmount', 'status', 'updatedAt'
+          ])
+          || (
+            incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt'])
+            && (
+              (existing().status == 'draft' && incoming().status in ['issued', 'paid'])
+              || (existing().status == 'issued' && incoming().status == 'paid')
+            )
+          )
+        );
+
+      allow delete: if isVerifiedOwner(userId)
+        && isValidId(userId)
+        && isValidId(invoiceId)
+        && existing().ownerId == request.auth.uid;
+
+      match /items/{itemId} {
+        allow get: if isOwner(userId)
+          && isValidId(userId)
+          && isValidId(invoiceId)
+          && isValidId(itemId);
+
+        allow list: if isOwner(userId) && resource.data.ownerId == request.auth.uid;
+
+        allow create: if isVerifiedOwner(userId)
+          && isValidId(userId)
+          && isValidId(invoiceId)
+          && isValidId(itemId)
+          && incoming().keys().hasAll([
+            'ownerId', 'productId', 'quantity', 'description',
+            'rate', 'amount', 'sortOrder', 'createdAt', 'updatedAt'
+          ])
+          && incoming().keys().hasOnly([
+            'ownerId', 'productId', 'quantity', 'description',
+            'rate', 'amount', 'sortOrder', 'createdAt', 'updatedAt'
+          ])
+          && isValidInvoiceItem(incoming(), userId)
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && existsAfter(/databases/$(database)/documents/users/$(userId)/invoices/$(invoiceId))
+          && getAfter(/databases/$(database)/documents/users/$(userId)/invoices/$(invoiceId)).data.ownerId == request.auth.uid
+          && getAfter(/databases/$(database)/documents/users/$(userId)/invoices/$(invoiceId)).data.status != 'paid';
+
+        allow update: if isVerifiedOwner(userId)
+          && isValidId(userId)
+          && isValidId(invoiceId)
+          && isValidId(itemId)
+          && isValidInvoiceItem(incoming(), userId)
+          && incoming().ownerId == existing().ownerId
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly([
+            'productId', 'quantity', 'description', 'rate', 'amount', 'sortOrder', 'updatedAt'
+          ])
+          && exists(/databases/$(database)/documents/users/$(userId)/invoices/$(invoiceId))
+          && get(/databases/$(database)/documents/users/$(userId)/invoices/$(invoiceId)).data.ownerId == request.auth.uid
+          && get(/databases/$(database)/documents/users/$(userId)/invoices/$(invoiceId)).data.status != 'paid';
+
+        allow delete: if isVerifiedOwner(userId)
+          && isValidId(userId)
+          && isValidId(invoiceId)
+          && isValidId(itemId)
+          && existing().ownerId == request.auth.uid
+          && exists(/databases/$(database)/documents/users/$(userId)/invoices/$(invoiceId))
+          && get(/databases/$(database)/documents/users/$(userId)/invoices/$(invoiceId)).data.status != 'paid';
+      }
+    }
+
+    match /users/{userId}/settings/{settingId} {
+      allow get: if isOwner(userId) && isValidId(userId) && settingId == 'company';
+
+      allow create: if isVerifiedOwner(userId)
+        && isValidId(userId)
+        && settingId == 'company'
+        && incoming().keys().hasAll(['ownerId', 'companyName', 'companyLine1', 'companyLine2', 'nextSequence', 'updatedAt'])
+        && incoming().keys().hasOnly(['ownerId', 'companyName', 'companyLine1', 'companyLine2', 'nextSequence', 'updatedAt'])
+        && isValidCompanySettings(incoming(), userId)
+        && incoming().updatedAt == request.time;
+
+      allow update: if isVerifiedOwner(userId)
+        && isValidId(userId)
+        && settingId == 'company'
+        && isValidCompanySettings(incoming(), userId)
+        && incoming().ownerId == existing().ownerId
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'companyName', 'companyLine1', 'companyLine2', 'nextSequence', 'updatedAt'
+        ]);
+
+      allow delete: if false;
+    }
+  }
+}
