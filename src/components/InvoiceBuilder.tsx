@@ -42,6 +42,8 @@ interface InvoiceBuilderProps {
   saving: boolean;
   exportingPdf: boolean;
   canSaveIssue?: boolean;
+  actionFeedback?: { text: string; tone: 'info' | 'error'; showSignIn?: boolean } | null;
+  onSignIn?: () => void;
   onChangeCompany: (next: Partial<CompanySettings>) => void;
   onChangeInvoiceNumber: (val: string) => void;
   onChangeDate: (val: string) => void;
@@ -71,6 +73,8 @@ export function InvoiceBuilder({
   saving,
   exportingPdf,
   canSaveIssue = true,
+  actionFeedback,
+  onSignIn,
   onChangeCompany,
   onChangeInvoiceNumber,
   onChangeDate,
@@ -605,6 +609,28 @@ export function InvoiceBuilder({
               </span>
             </div>
 
+            {actionFeedback && (
+              <div
+                role="status"
+                className={`rounded-lg px-3 py-2.5 text-xs flex items-center justify-between gap-3 border ${
+                  actionFeedback.tone === 'error'
+                    ? 'bg-red-50 border-red-200 text-red-800'
+                    : 'bg-emerald-50 border-emerald-200 text-emerald-800'
+                }`}
+              >
+                <span className="leading-snug">{actionFeedback.text}</span>
+                {actionFeedback.showSignIn && onSignIn && (
+                  <button
+                    type="button"
+                    onClick={onSignIn}
+                    className="px-2.5 py-1 text-xs font-semibold text-white bg-slate-900 hover:bg-slate-800 rounded-md whitespace-nowrap shrink-0 cursor-pointer"
+                  >
+                    Sign in
+                  </button>
+                )}
+              </div>
+            )}
+
             <div className="grid grid-cols-2 gap-2">
               {!isLocked && canSaveIssue && (
                 <>
@@ -651,15 +677,16 @@ export function InvoiceBuilder({
                 className="flex items-center justify-center gap-1.5 px-3 py-2 text-sm font-medium text-slate-900 bg-white border border-slate-300 hover:bg-slate-50 disabled:opacity-50 rounded-lg transition-colors cursor-pointer whitespace-nowrap"
               >
                 <Download className="w-4 h-4" />
-                {exportingPdf ? 'Creating PDF...' : 'Save as PDF'}
+                {exportingPdf ? 'Preparing...' : 'Save as PDF'}
               </button>
               <button
                 type="button"
+                disabled={exportingPdf}
                 onClick={onPrint}
-                className="flex items-center justify-center gap-1.5 px-3 py-2 text-sm font-medium text-slate-700 bg-white border border-slate-300 hover:bg-slate-50 rounded-lg transition-colors cursor-pointer whitespace-nowrap"
+                className="flex items-center justify-center gap-1.5 px-3 py-2 text-sm font-medium text-slate-700 bg-white border border-slate-300 hover:bg-slate-50 disabled:opacity-50 rounded-lg transition-colors cursor-pointer whitespace-nowrap"
               >
                 <Printer className="w-4 h-4" />
-                Print
+                {exportingPdf ? 'Preparing...' : 'Print'}
               </button>
             </div>
           </div>

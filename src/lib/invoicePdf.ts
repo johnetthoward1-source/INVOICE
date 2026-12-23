@@ -20,9 +20,16 @@ export interface InvoicePdfInput {
   items: InvoiceLineItem[];
 }
 
+export interface GeneratedInvoicePdf {
+  filename: string;
+  blob: Blob;
+  pdfUrl: string;
+  pageDataUrls: string[];
+}
+
 const SRC_W = 569;
 const SRC_H = 738;
-const SCALE = 4; // 2276 x 2952 px (~300 DPI US Letter)
+const SCALE = 3; // 1707 x 2214 px (crisp ~210 DPI US Letter, fast & reliable)
 const TEMPLATE_IMG = '/assets/aistudio/image_b5478c2f.png';
 
 const BRAND_LOGOS = [
@@ -38,14 +45,82 @@ const BRAND_LOGOS = [
   { x: 423, y: 266, w: 55, h: 53 }, // Exeter
 ];
 
-function loadTemplateImage(): Promise<HTMLImageElement | null> {
+let cachedTemplateImg: HTMLImageElement | null = null;
+let templateLoadPromise: Promise<HTMLImageElement | null> | null = null;
+
+function withTimeout<T>(promise: Promise<T>, ms: number, fallback: T): Promise<T> {
   return new Promise((resolve) => {
-    const img = new Image();
-    img.crossOrigin = 'anonymous';
-    img.onload = () => resolve(img);
-    img.onerror = () => resolve(null);
-    img.src = TEMPLATE_IMG;
+    let settled = false;
+    const timer = window.setTimeout(() => {
+      if (!settled) {
+        settled = true;
+        resolve(fallback);
+      }
+    }, ms);
+    promise
+      .then((val) => {
+        if (!settled) {
+          settled = true;
+          window.clearTimeout(timer);
+          resolve(val);
+        }
+      })
+      .catch(() => {
+        if (!settled) {
+          settled = true;
+          window.clearTimeout(timer);
+          resolve(fallback);
+        }
+      });
   });
+}
+
+async function loadTemplateImage(): Promise<HTMLImageElement | null> {
+  if (cachedTemplateImg) return cachedTemplateImg;
+  if (templateLoadPromise) return templateLoadPromise;
+
+  templateLoadPromise = withTimeout(
+    (async () => {
+      try {
+        // Fetch same-origin as blob so canvas never hits CORS tainting
+        const res = await fetch(TEMPLATE_IMG, { cache: 'force-cache' });
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        const blob = await res.blob();
+        const objectUrl = URL.createObjectURL(blob);
+        const img = await new Promise<HTMLImageElement | null>((resolve) => {
+          const el = new Image();
+          el.onload = () => {
+            URL.revokeObjectURL(objectUrl);
+            resolve(el);
+          };
+          el.onerror = () => {
+            URL.revokeObjectURL(objectUrl);
+            resolve(null);
+          };
+          el.src = objectUrl;
+        });
+        if (img) cachedTemplateImg = img;
+        return img;
+      } catch {
+        // Direct Image fallback
+        return await new Promise<HTMLImageElement | null>((resolve) => {
+          const el = new Image();
+          el.onload = () => {
+            cachedTemplateImg = el;
+            resolve(el);
+          };
+          el.onerror = () => resolve(null);
+          el.src = TEMPLATE_IMG;
+        });
+      }
+    })(),
+    4000,
+    null,
+  ).finally(() => {
+    templateLoadPromise = null;
+  });
+
+  return templateLoadPromise;
 }
 
 function traceRoundRect(
@@ -300,9 +375,9 @@ function drawPage(
   return canvas.toDataURL('image/png');
 }
 
-export async function downloadInvoicePdf(input: InvoicePdfInput): Promise<string> {
-  if (document.fonts && typeof document.fonts.ready !== 'undefined') {
-    await document.fonts.ready;
+export async function generateInvoicePdf(input: InvoicePdfInput): Promise<GeneratedInvoicePdf> {
+  if (typeof document !== 'undefined' && document.fonts?.ready) {
+    await withTimeout(document.fonts.ready, 1500, undefined);
   }
   const templateImg = await loadTemplateImage();
   const validItems = input.items.filter(
@@ -338,9 +413,11 @@ export async function downloadInvoicePdf(input: InvoicePdfInput): Promise<string
   const offsetX = (pageW - drawW) / 2;
   const offsetY = (pageH - drawH) / 2;
 
+  const pageDataUrls: string[] = [];
   chunks.forEach((chunk, idx) => {
     if (idx > 0) pdf.addPage('letter', 'portrait');
     const dataUrl = drawPage(templateImg, input, chunk, idx, chunks.length, grandTotal);
+    pageDataUrls.push(dataUrl);
     pdf.addImage(dataUrl, 'PNG', offsetX, offsetY, drawW, drawH, undefined, 'FAST');
   });
 
@@ -348,15 +425,32 @@ export async function downloadInvoicePdf(input: InvoicePdfInput): Promise<string
   const filename = `Eid-Brothers-${safeInv}.pdf`;
 
   const blob = pdf.output('blob');
-  const url = URL.createObjectURL(blob);
+  const pdfUrl = URL.createObjectURL(blob);
+
+  return { filename, blob, pdfUrl, pageDataUrls };
+}
+
+export function triggerFileDownload(url: string, filename: string): void {
   const a = document.createElement('a');
   a.href = url;
   a.download = filename;
   a.rel = 'noopener';
+  a.style.display = 'none';
   document.body.appendChild(a);
   a.click();
   document.body.removeChild(a);
-  window.setTimeout(() => URL.revokeObjectURL(url), 5000);
+}
 
-  return filename;
+export function isRunningInIframe(): boolean {
+  try {
+    return window.self !== window.top;
+  } catch {
+    return true;
+  }
+}
+
+export async function downloadInvoicePdf(input: InvoicePdfInput): Promise<GeneratedInvoicePdf> {
+  const generated = await generateInvoicePdf(input);
+  triggerFileDownload(generated.pdfUrl, generated.filename);
+  return generated;
 }

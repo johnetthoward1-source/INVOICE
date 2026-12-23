@@ -45,14 +45,50 @@ import {
   todayIso,
 } from './types';
 import { DEFAULT_CATALOG_PRODUCTS } from './data/defaultCatalog';
-import { downloadInvoicePdf } from './lib/invoicePdf';
+import {
+  GeneratedInvoicePdf,
+  generateInvoicePdf,
+  isRunningInIframe,
+  triggerFileDownload,
+} from './lib/invoicePdf';
 import { InvoiceBuilder } from './components/InvoiceBuilder';
+import { InvoiceExportModal } from './components/InvoiceExportModal';
 import { ProductsManager } from './components/ProductsManager';
 import { CustomersManager } from './components/CustomersManager';
 import { InvoiceHistory } from './components/InvoiceHistory';
 import { AdminDashboard } from './components/AdminDashboard';
 
 type Tab = 'invoice' | 'products' | 'customers' | 'history' | 'admin';
+
+function formatUserError(err: unknown, fallback: string): string {
+  const raw = err instanceof Error ? err.message : String(err ?? '');
+  if (!raw) return fallback;
+  try {
+    const parsed = JSON.parse(raw) as {
+      error?: string;
+      authInfo?: { emailVerified?: boolean | null; email?: string | null };
+    };
+    if (parsed && typeof parsed.error === 'string') {
+      const msg = parsed.error;
+      if (msg.toLowerCase().includes('insufficient permissions') || msg.toLowerCase().includes('permission-denied')) {
+        if (parsed.authInfo?.emailVerified === false) {
+          return 'Your Google email is not verified. Please sign in with a verified Google account.';
+        }
+        return 'Permission denied by database rules. Make sure you are signed in as the admin or an assigned invoice issuer.';
+      }
+      if (msg.toLowerCase().includes('unauthenticated')) {
+        return 'Please sign in with Google to save or issue invoices.';
+      }
+      return msg;
+    }
+  } catch {
+    // Plain error message
+  }
+  if (raw.toLowerCase().includes('offline')) {
+    return 'You appear to be offline. Check your connection and try again.';
+  }
+  return raw;
+}
 
 function computeNextSequence(settingsSeq: number, invoices: InvoiceRecord[]): number {
   let maxFound = 0;
@@ -77,6 +113,15 @@ export default function App() {
   const [saving, setSaving] = useState(false);
   const [exportingPdf, setExportingPdf] = useState(false);
   const [toast, setToast] = useState<{ text: string; tone: 'info' | 'error' } | null>(null);
+  const [actionFeedback, setActionFeedback] = useState<{
+    text: string;
+    tone: 'info' | 'error';
+    showSignIn?: boolean;
+  } | null>(null);
+  const [exportModal, setExportModal] = useState<{
+    mode: 'pdf' | 'print';
+    generated: GeneratedInvoicePdf;
+  } | null>(null);
 
   // Shared org collections
   const [products, setProducts] = useState<Product[]>([]);
@@ -204,9 +249,10 @@ export default function App() {
   const handleSignIn = async () => {
     try {
       await signInWithPopup(auth, googleProvider);
+      setActionFeedback(null);
       showToast('Signed in.');
     } catch (err) {
-      showToast(err instanceof Error ? err.message : 'Sign-in cancelled.', 'error');
+      showToast(formatUserError(err, 'Sign-in cancelled.'), 'error');
     }
   };
 
@@ -426,18 +472,34 @@ export default function App() {
   // ---------- Invoice Actions ----------
   const handleSaveInvoice = async (nextStatus: InvoiceStatus) => {
     if (!uid || !userEmail) {
-      showToast('Sign in with Google to save or issue invoices.', 'error');
+      const msg = 'Sign in with Google to save or issue invoices.';
+      setActionFeedback({ text: msg, tone: 'error', showSignIn: true });
+      showToast(msg, 'error');
       return;
     }
     if (!canIssueInvoices) {
-      showToast('Your account does not have permission to issue invoices.', 'error');
+      const msg = 'Your account does not have permission to issue invoices.';
+      setActionFeedback({ text: msg, tone: 'error' });
+      showToast(msg, 'error');
       return;
     }
     if (!customerName.trim()) {
-      showToast('Enter a Bill To customer name before saving.', 'error');
+      const msg = 'Enter a Bill To customer name before saving.';
+      setActionFeedback({ text: msg, tone: 'error' });
+      showToast(msg, 'error');
       return;
     }
+    if (!invoiceNumber.trim()) {
+      const msg = 'Enter an Invoice # before saving.';
+      setActionFeedback({ text: msg, tone: 'error' });
+      showToast(msg, 'error');
+      return;
+    }
+    const cleanDate = invDate.trim() || todayIso();
+    if (!invDate.trim()) setInvDate(cleanDate);
+
     setSaving(true);
+    setActionFeedback(null);
     try {
       const wasNew = !editingInvoiceId;
       const result = await saveInvoiceWithItems(uid, userEmail, {
@@ -445,7 +507,7 @@ export default function App() {
         existingOwnerId: editingOwnerId ?? undefined,
         existingIssuedByEmail: editingIssuedByEmail ?? undefined,
         invoiceNumber,
-        date: invDate,
+        date: cleanDate,
         customerName,
         customerAddress,
         companyName: company.companyName,
@@ -462,18 +524,26 @@ export default function App() {
       const updatedInvoices = [result.record, ...invoices.filter((i) => i.id !== result.id)];
       setInvoices(updatedInvoices);
 
+      // Advance invoice sequence independently so a secondary error cannot mask a saved invoice
       if (wasNew && isAdmin) {
-        const nextSeq = computeNextSequence(company.nextSequence + 1, updatedInvoices);
-        const savedSettings = await saveCompanySettings(uid, { ...company, nextSequence: nextSeq });
-        setCompany(savedSettings);
+        try {
+          const nextSeq = computeNextSequence(company.nextSequence + 1, updatedInvoices);
+          const savedSettings = await saveCompanySettings(uid, { ...company, nextSequence: nextSeq });
+          setCompany(savedSettings);
+        } catch (seqErr) {
+          console.warn('Unable to advance invoice sequence:', seqErr);
+        }
       }
-      showToast(
+      const okMsg =
         nextStatus === 'issued'
           ? `Saved & issued ${result.record.invoiceNumber}.`
-          : `Saved draft ${result.record.invoiceNumber}.`,
-      );
+          : `Saved draft ${result.record.invoiceNumber}.`;
+      setActionFeedback({ text: okMsg, tone: 'info' });
+      showToast(okMsg);
     } catch (err) {
-      showToast(err instanceof Error ? err.message : 'Unable to save invoice.', 'error');
+      const errMsg = formatUserError(err, 'Unable to save invoice.');
+      setActionFeedback({ text: errMsg, tone: 'error' });
+      showToast(errMsg, 'error');
     } finally {
       setSaving(false);
     }
@@ -488,9 +558,13 @@ export default function App() {
       setInvoices((prev) =>
         prev.map((inv) => (inv.id === editingInvoiceId ? { ...inv, status: 'paid' } : inv)),
       );
-      showToast(`Marked ${invoiceNumber} as Paid.`);
+      const msg = `Marked ${invoiceNumber} as Paid.`;
+      setActionFeedback({ text: msg, tone: 'info' });
+      showToast(msg);
     } catch (err) {
-      showToast(err instanceof Error ? err.message : 'Unable to update status.', 'error');
+      const errMsg = formatUserError(err, 'Unable to update status.');
+      setActionFeedback({ text: errMsg, tone: 'error' });
+      showToast(errMsg, 'error');
     } finally {
       setSaving(false);
     }
@@ -617,42 +691,84 @@ export default function App() {
   };
 
   // ---------- PDF / Print ----------
+  const closeExportModal = () => {
+    setExportModal((prev) => {
+      if (prev) URL.revokeObjectURL(prev.generated.pdfUrl);
+      return null;
+    });
+  };
+
+  const buildPdfPayload = () => ({
+    companyName: company.companyName,
+    companyLine1: company.companyLine1,
+    companyLine2: company.companyLine2,
+    invoiceNumber,
+    date: invDate,
+    customerName,
+    customerAddress,
+    items,
+  });
+
   const handleDownloadPdf = async () => {
     setExportingPdf(true);
+    setActionFeedback(null);
     try {
-      const filename = await downloadInvoicePdf({
-        companyName: company.companyName,
-        companyLine1: company.companyLine1,
-        companyLine2: company.companyLine2,
-        invoiceNumber,
-        date: invDate,
-        customerName,
-        customerAddress,
-        items,
+      const generated = await generateInvoicePdf(buildPdfPayload());
+      // Replace any previous modal URL cleanly
+      setExportModal((prev) => {
+        if (prev) URL.revokeObjectURL(prev.generated.pdfUrl);
+        return { mode: 'pdf', generated };
       });
-      showToast(`Downloaded ${filename}.`);
+      // Attempt immediate download AND leave modal open with fresh user-gesture link
+      try {
+        triggerFileDownload(generated.pdfUrl, generated.filename);
+      } catch {
+        // Fallback link is visible inside the opened modal
+      }
+      const msg = `PDF ready: ${generated.filename}`;
+      setActionFeedback({ text: msg, tone: 'info' });
+      showToast(msg);
     } catch (err) {
-      showToast(err instanceof Error ? err.message : 'Unable to generate PDF.', 'error');
+      const errMsg = formatUserError(err, 'Unable to generate PDF.');
+      setActionFeedback({ text: errMsg, tone: 'error' });
+      showToast(errMsg, 'error');
     } finally {
       setExportingPdf(false);
     }
   };
 
   const handlePrint = () => {
-    const inIframe = (() => {
+    if (!isRunningInIframe()) {
+      setActiveTab('invoice');
+      closeExportModal();
       try {
-        return window.self !== window.top;
+        window.print();
+        return;
       } catch {
-        return true;
+        // Fall through to export modal
       }
-    })();
-    if (inIframe) {
-      void handleDownloadPdf();
-      showToast('Printing is blocked in preview frames—downloaded PDF instead.');
-      return;
     }
-    setActiveTab('invoice');
-    window.setTimeout(() => window.print(), 80);
+    // Inside sandboxed preview iframes, browser print is blocked — open crisp print/export modal
+    setExportingPdf(true);
+    setActionFeedback(null);
+    void generateInvoicePdf(buildPdfPayload())
+      .then((generated) => {
+        setExportModal((prev) => {
+          if (prev) URL.revokeObjectURL(prev.generated.pdfUrl);
+          return { mode: 'print', generated };
+        });
+        const msg = 'Preview ready — use Download PDF or Open in New Tab to print.';
+        setActionFeedback({ text: msg, tone: 'info' });
+        showToast(msg);
+      })
+      .catch((err) => {
+        const errMsg = formatUserError(err, 'Unable to prepare invoice for printing.');
+        setActionFeedback({ text: errMsg, tone: 'error' });
+        showToast(errMsg, 'error');
+      })
+      .finally(() => {
+        setExportingPdf(false);
+      });
   };
 
   // ---------- Admin Bulk Upload & Team Assignment ----------
@@ -879,6 +995,8 @@ export default function App() {
             saving={saving}
             exportingPdf={exportingPdf}
             canSaveIssue={!uid || canIssueInvoices}
+            actionFeedback={actionFeedback}
+            onSignIn={() => void handleSignIn()}
             onChangeCompany={(patch) => setCompany((prev) => ({ ...prev, ...patch }))}
             onChangeInvoiceNumber={setInvoiceNumber}
             onChangeDate={setInvDate}
@@ -889,7 +1007,10 @@ export default function App() {
             onChangeItems={setItems}
             onSaveInvoice={handleSaveInvoice}
             onMarkPaid={handleMarkCurrentPaid}
-            onNewInvoice={handleNewInvoice}
+            onNewInvoice={() => {
+              setActionFeedback(null);
+              handleNewInvoice();
+            }}
             onDuplicate={handleDuplicateCurrent}
             onQuickSaveProduct={handleQuickSaveProduct}
             onQuickSaveCustomer={handleQuickSaveCustomer}
@@ -962,6 +1083,39 @@ export default function App() {
           />
         )}
       </main>
+
+      {exportModal && (
+        <InvoiceExportModal
+          mode={exportModal.mode}
+          generated={exportModal.generated}
+          inIframe={isRunningInIframe()}
+          onClose={closeExportModal}
+          onTriggerPrint={() => {
+            closeExportModal();
+            setActiveTab('invoice');
+            window.setTimeout(() => {
+              try {
+                window.print();
+              } catch {
+                showToast('Browser print is blocked in this frame.', 'error');
+              }
+            }, 60);
+          }}
+        />
+      )}
+
+      {toast && (
+        <div
+          role="status"
+          className={`no-print fixed bottom-5 right-5 z-40 max-w-sm rounded-xl px-4 py-3 text-xs font-medium shadow-lg border ${
+            toast.tone === 'error'
+              ? 'bg-red-600 text-white border-red-700'
+              : 'bg-slate-900 text-white border-slate-800'
+          }`}
+        >
+          {toast.text}
+        </div>
+      )}
     </div>
   );
 }

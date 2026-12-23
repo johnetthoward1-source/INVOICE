@@ -61,6 +61,8 @@ body {
     margin: 0 auto !important;
     width: 8in !important;
     max-width: 100% !important;
+    height: auto !important;
+    overflow: visible !important;
     border: none !important;
     page-break-after: auto;
   }
